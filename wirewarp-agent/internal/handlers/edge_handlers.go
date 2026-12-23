@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 	"github.com/wirewarp/agent/internal/executor"
 	"github.com/wirewarp/agent/internal/firewall"
 )
@@ -145,10 +146,16 @@ func (h *EdgeHandlers) handleNodeRole(raw json.RawMessage) (string, error) {
 		}
 		if !value {
 			next.EdgeDisabled = true
+			next.LANEgress = nil
 		}
 		return nil
 	}); err != nil {
 		return "", fmt.Errorf("persist edge node role: %w", err)
+	}
+	if !*p.IsGateway && len(saved.LANEgress) > 0 {
+		if _, err := egress.Heal(h.cfg); err != nil {
+			return "", fmt.Errorf("clear gateway egress: %w", err)
+		}
 	}
 	if !*p.IsGateway && (saved.EdgeDesired != nil || saved.EdgeRuntimePending || len(saved.EdgeIngressGuard) != 0) {
 		return h.stopDisabledEdge(nil)

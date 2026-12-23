@@ -2,6 +2,7 @@ import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, select, func
@@ -39,7 +40,8 @@ from app.realtime.events import (
 )
 from app.services.crowdsec_ops import build_whitelist, whitelist_hash
 from app.services.edge_ops import component_phase, dispatch_edge_desired_state
-from app.services.tunnel_server_ops import dispatch_add_peer_for_attachment, dispatch_wg_init
+from app.services.port_forward_ops import serialize_server_runtime_mutation
+from app.services.tunnel_server_ops import dispatch_add_peer_for_attachment, dispatch_set_lan_egress, dispatch_wg_init
 from app.websocket.hub import manager
 
 logger = logging.getLogger(__name__)
@@ -49,6 +51,46 @@ logger = logging.getLogger(__name__)
 # (egress_attachment_id IS NOT NULL) ignore this — operator intent is
 # sticky regardless of whether the host is currently active.
 LAN_CLIENT_TTL = timedelta(minutes=30)
+
+
+async def _check_lan_egress(client: TunnelClient, report, db: AsyncSession) -> bool:
+    """Compare the gateway's verified rules with the current database selection."""
+    hosts = (await db.scalars(select(GatewayLanClient).where(
+        GatewayLanClient.tunnel_client_id == client.id
+    ).execution_options(populate_existing=True))).all()
+    attachments = {a.id: a for a in await db.scalars(select(TunnelClientAttachment).where(
+        TunnelClientAttachment.tunnel_client_id == client.id
+    ))}
+    changed = False
+    remaining = dict(report) if isinstance(report, dict) else None
+    repairs = []
+    for host in hosts:
+        applied = None
+        if remaining is not None:
+            actual = remaining.pop(host.lan_ip, None)
+            attachment = attachments.get(host.egress_attachment_id) if client.is_gateway else None
+            if attachment:
+                expected = {"route_table_id": attachment.route_table_id, "wg_interface": attachment.wg_interface}
+                if host.egress_exceptions:
+                    expected["exceptions"] = host.egress_exceptions
+                applied = actual == expected
+            else:
+                applied = actual is None
+            if not applied:
+                repairs.append((host.lan_ip, attachment, host.egress_exceptions))
+        if host.egress_applied != applied:
+            host.egress_applied = applied
+            changed = True
+    # A host can expire after its pin was cleared while the agent was offline.
+    for source in remaining or {}:
+        try:
+            IPv4Address(source)
+        except ValueError:
+            continue
+        repairs.append((source, None, None))
+    for source, attachment, exceptions in repairs:
+        await dispatch_set_lan_egress(client, source, attachment, db, exceptions)
+    return changed
 
 
 async def handle_heartbeat(agent_id: str, msg: dict, db: AsyncSession) -> None:
@@ -148,9 +190,8 @@ async def handle_heartbeat(agent_id: str, msg: dict, db: AsyncSession) -> None:
                     server_for_init = server
 
     # Gateway client agents report observed LAN hosts via heartbeat. Upsert
-    # them into gateway_lan_clients so the dashboard can display + offer
-    # egress pinning. The agent only emits this list for clients that have
-    # `is_gateway=true` and at least one active LAN-egress flow.
+    # them even when the latest report has no active LAN flows.
+    client_row = None
     lan_clients_report = msg.get("lan_clients")
     if isinstance(lan_clients_report, list):
         client_row = await db.scalar(
@@ -315,6 +356,14 @@ async def handle_heartbeat(agent_id: str, msg: dict, db: AsyncSession) -> None:
             wg_peer_dirty = True
 
     await db.commit()
+    # Release the heartbeat transaction before waiting on a policy edit.
+    # Re-read committed selections so a late report cannot verify an old pin.
+    if client_row is not None:
+        async with serialize_server_runtime_mutation(uuid.UUID(int=0), db):
+            await db.refresh(client_row)
+            if await _check_lan_egress(client_row, msg.get("lan_egress"), db):
+                lan_dirty = True
+            await db.commit()
     if agent_dirty:
         emit_agent_changed()
     if server_dirty:

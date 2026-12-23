@@ -22,6 +22,7 @@ isn't taking the tunnel anymore).
 import asyncio
 import logging
 import uuid
+from ipaddress import IPv4Address, IPv4Network
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -158,6 +159,18 @@ async def _resolve_ip(
     return ip_row
 
 
+def _validate_source(client: TunnelClient, source: str) -> None:
+    try:
+        host = IPv4Address(source)
+        network = IPv4Network(client.vm_network or "", strict=False)
+    except ValueError:
+        raise HTTPException(400, "A valid IPv4 host and gateway LAN network are required")
+    if (host not in network or source == client.lan_ip or host.is_multicast
+            or host.is_loopback or host.is_link_local or host.is_unspecified
+            or (network.prefixlen < 31 and host in (network.network_address, network.broadcast_address))):
+        raise HTTPException(400, "Choose a host on this gateway's LAN")
+
+
 @router.get("/lan-clients", response_model=list[GatewayLanClientRead])
 async def list_all_lan_clients(
     db: AsyncSession = Depends(get_db),
@@ -221,6 +234,10 @@ async def _create_lan_client_locked(
     client = await db.scalar(select(TunnelClient).where(TunnelClient.id == client_id))
     if client is None:
         raise HTTPException(status_code=404, detail="Gateway client not found")
+    if body.egress_exceptions and body.egress_attachment_id is None:
+        raise HTTPException(400, "Destination exceptions require an egress attachment")
+    if body.egress_attachment_id is not None:
+        _validate_source(client, body.lan_ip)
     if (
         body.egress_attachment_id is not None
         or body.egress_tunnel_server_ip_id is not None
@@ -279,6 +296,7 @@ async def _create_lan_client_locked(
         mac=body.mac,
         hostname=body.hostname,
         egress_attachment_id=body.egress_attachment_id,
+        egress_exceptions=body.egress_exceptions or None,
         egress_tunnel_server_ip_id=body.egress_tunnel_server_ip_id,
         dns_record_ids=[r.model_dump() for r in body.dns_record_ids] if body.dns_record_ids else None,
     )
@@ -308,7 +326,7 @@ async def _create_lan_client_locked(
     await db.refresh(lan_client)
 
     if attachment is not None:
-        await dispatch_set_lan_egress(client, lan_client.lan_ip, attachment, db)
+        sent, _ = await dispatch_set_lan_egress(client, lan_client.lan_ip, attachment, db, lan_client.egress_exceptions)
         if new_ip_row is not None:
             server = await db.scalar(
                 select(TunnelServer).where(TunnelServer.id == attachment.tunnel_server_id)
@@ -319,6 +337,8 @@ async def _create_lan_client_locked(
         if new_ip:
             await _run_dns_sync(lan_client, new_ip, db)
     emit_lan_client_changed()
+    if attachment is not None and not sent:
+        raise HTTPException(503, "LAN client saved. Gateway delivery failed. Check the pin after reconnect.")
     return lan_client
 
 
@@ -337,6 +357,7 @@ async def update_lan_client(
     if (
         "egress_attachment_id" in fields_set
         or "egress_tunnel_server_ip_id" in fields_set
+        or "egress_exceptions" in fields_set
     ):
         async with serialize_server_runtime_mutation(uuid.UUID(int=0), db):
             return await _update_lan_client_locked(client_id, lan_client_id, body, db)
@@ -416,7 +437,10 @@ async def _update_lan_client_locked(
         "egress_attachment_id" in fields_set
         or "egress_tunnel_server_ip_id" in fields_set
     )
-    if egress_touched and not client.is_gateway:
+    exceptions_touched = "egress_exceptions" in fields_set
+    if exceptions_touched and not egress_touched:
+        attachment = prev_attachment
+    if (egress_touched or exceptions_touched) and not client.is_gateway:
         raise HTTPException(
             status_code=409,
             detail="LAN egress can only be changed for a gateway client",
@@ -425,7 +449,11 @@ async def _update_lan_client_locked(
     # The agent-online gate only matters when we're going to dispatch
     # routing/SNAT commands. Pure metadata edits (hostname, MAC, DNS
     # bindings) don't talk to the agent.
-    if egress_touched and not manager.is_connected(str(client.agent_id)):
+    if exceptions_touched and body.egress_exceptions and attachment is None:
+        raise HTTPException(400, "Destination exceptions require an egress attachment")
+    if attachment is not None:
+        _validate_source(client, lan_client.lan_ip)
+    if (egress_touched or exceptions_touched) and not manager.is_connected(str(client.agent_id)):
         raise HTTPException(
             status_code=503,
             detail=(
@@ -445,6 +473,10 @@ async def _update_lan_client_locked(
     if egress_touched:
         lan_client.egress_attachment_id = body.egress_attachment_id
         lan_client.egress_tunnel_server_ip_id = body.egress_tunnel_server_ip_id
+    if exceptions_touched or (egress_touched and attachment is None):
+        lan_client.egress_exceptions = body.egress_exceptions or None
+    if egress_touched or exceptions_touched:
+        lan_client.egress_applied = None
     # dns_record_ids can be patched independently of the egress fields —
     # operator wires up which records track this host once, then changes
     # egress freely. None on the body means "leave as-is"; an explicit
@@ -477,10 +509,11 @@ async def _update_lan_client_locked(
             emit_tunnel_server_changed()
     await db.refresh(lan_client)
 
-    if egress_touched:
-        # Routing pin: always re-issue (covers both set and clear).
-        await dispatch_set_lan_egress(client, lan_client.lan_ip, attachment, db)
+    sent = True
+    if egress_touched or exceptions_touched:
+        sent, _ = await dispatch_set_lan_egress(client, lan_client.lan_ip, attachment, db, lan_client.egress_exceptions)
 
+    if egress_touched:
         # SNAT delta: clear the old VPS rule if the IP pin moved off it, then
         # set on the new VPS. Skipped when both old and new are None or when
         # the IP id didn't actually change.
@@ -508,6 +541,8 @@ async def _update_lan_client_locked(
                 await _run_dns_sync(lan_client, new_ip, db)
 
     emit_lan_client_changed()
+    if not sent:
+        raise HTTPException(503, "Egress policy saved. Gateway delivery failed. Check the pin after reconnect.")
     return lan_client
 
 

@@ -19,6 +19,7 @@ import (
 	"nhooyr.io/websocket/wsjson"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 	"github.com/wirewarp/agent/internal/executor"
 	"github.com/wirewarp/agent/internal/lanscan"
 	"github.com/wirewarp/agent/internal/validate"
@@ -261,6 +262,11 @@ func (c *Client) connect(ctx context.Context) error {
 				hosts = []lanscan.LanClient{}
 			}
 			h["lan_clients"] = hosts
+			if pins, err := egress.Report(c.cfg); err == nil {
+				h["lan_egress"] = pins
+			} else {
+				log.Printf("[heartbeat] inspect LAN egress: %v", err)
+			}
 		}
 		// On agents hosting a road-warrior VPN endpoint, scrape
 		// `wg show <iface> dump` per peer so the dashboard can show

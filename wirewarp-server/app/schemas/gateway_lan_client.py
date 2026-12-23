@@ -1,7 +1,25 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel
+from ipaddress import IPv4Address
+from pydantic import BaseModel, field_validator
+
+
+class EgressOptions(BaseModel):
+    egress_exceptions: list[str] | None = None
+
+    @field_validator("egress_exceptions")
+    @classmethod
+    def validate_exceptions(cls, values):
+        if values is None:
+            return None
+        if len(values) > 32 or len(set(values)) != len(values):
+            raise ValueError("Specify up to 32 distinct IPv4 destinations")
+        for value in values:
+            ip = IPv4Address(value)
+            if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified or int(ip) == 0xffffffff:
+                raise ValueError("Use unicast IPv4 destinations")
+        return sorted(values)
 
 
 class DnsRecordRef(BaseModel):
@@ -17,6 +35,8 @@ class DnsRecordRef(BaseModel):
 
 
 class GatewayLanClientRead(BaseModel):
+    egress_exceptions: list[str] | None = None
+    egress_applied: bool | None = None
     id: uuid.UUID
     tunnel_client_id: uuid.UUID
     lan_ip: str
@@ -32,7 +52,7 @@ class GatewayLanClientRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class GatewayLanClientCreate(BaseModel):
+class GatewayLanClientCreate(EgressOptions):
     """POST body. Manually register a LAN host that hasn't been auto-
     discovered yet (e.g. one that hasn't sent any public-bound traffic
     so conntrack hasn't seen it). Idempotent on (tunnel_client_id, lan_ip)
@@ -50,7 +70,7 @@ class GatewayLanClientCreate(BaseModel):
     dns_record_ids: list[DnsRecordRef] | None = None
 
 
-class GatewayLanClientUpdate(BaseModel):
+class GatewayLanClientUpdate(EgressOptions):
     """PATCH body. Set egress_attachment_id=null to clear pinning (egress
     falls back to the LAN's default router). Setting
     `egress_tunnel_server_ip_id` to a non-null value drives a per-host

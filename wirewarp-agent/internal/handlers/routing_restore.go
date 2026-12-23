@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 	"github.com/wirewarp/agent/internal/iptables"
 	"github.com/wirewarp/agent/internal/wireguard"
 )
@@ -84,6 +85,9 @@ func restoreRoutingClient(cfg *config.Config) error {
 			log.Printf("[restore-routing] %s re-installed: %v", att.WGInterface, healed)
 			healedAny = true
 		}
+	}
+	if _, err := egress.Heal(cfg); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	if healedAny {
 		if persistErr := iptables.SaveRules(); persistErr != nil {

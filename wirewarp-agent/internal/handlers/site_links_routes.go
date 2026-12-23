@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 )
 
 const siteRouteProtocol = "242"
@@ -58,7 +59,7 @@ func siteRoutePlan(saved *config.Config, p *config.SiteLinkSnapshot) ([]config.S
 			return nil, err
 		}
 	}
-	if len(unique) > 499 {
+	if len(unique) > egress.ExceptionPriority-4501 {
 		return nil, fmt.Errorf("site-link route limit exceeded")
 	}
 	old := map[string]config.SiteLinkRoute{}
@@ -78,7 +79,7 @@ func siteRoutePlan(saved *config.Config, p *config.SiteLinkSnapshot) ([]config.S
 		if previous, ok := old[key]; ok {
 			r.Table, r.Priority = previous.Table, previous.Priority
 		} else {
-			for priority := 4501; priority < 5000; priority++ {
+			for priority := 4501; priority < egress.ExceptionPriority; priority++ {
 				if !used[priority] {
 					r.Priority, r.Table = priority, 60000+priority-4501
 					used[priority] = true

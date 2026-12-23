@@ -31,6 +31,8 @@ class GatewayLanClient(Base):
         UUID(as_uuid=True), ForeignKey("tunnel_clients.id", ondelete="CASCADE"), nullable=False
     )
     lan_ip: Mapped[str] = mapped_column(String, nullable=False)
+    egress_exceptions: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
+    egress_applied: Mapped[bool | None]
     mac: Mapped[str | None] = mapped_column(String, nullable=True)
     hostname: Mapped[str | None] = mapped_column(String, nullable=True)
     last_seen: Mapped[datetime] = mapped_column(

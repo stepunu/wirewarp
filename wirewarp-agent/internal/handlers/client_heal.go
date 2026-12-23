@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 	"github.com/wirewarp/agent/internal/iptables"
 	"github.com/wirewarp/agent/internal/wireguard"
 )
@@ -66,6 +67,11 @@ func (h *ClientHandlers) healOnce() {
 			log.Printf("[heal] attachment %s re-installed: %v", att.WGInterface, healed)
 			h.emitHealEvent("client", att.WGInterface, healed)
 		}
+	}
+	if changed, err := egress.Heal(h.cfg); err != nil {
+		log.Printf("[heal] LAN egress: %v", err)
+	} else if changed {
+		h.emitHealEvent("client", "lan", []string{"lan_egress"})
 	}
 	if anyHealed {
 		if err := iptables.SaveRules(); err != nil {

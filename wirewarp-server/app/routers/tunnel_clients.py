@@ -177,7 +177,7 @@ async def update_tunnel_client(
     if current_is_gateway is None:
         raise HTTPException(status_code=404, detail="Tunnel client not found")
     requested = body.model_dump(exclude_unset=True)
-    if current_is_gateway and requested.get("is_gateway") is False:
+    if current_is_gateway and (requested.get("is_gateway") is False or {"lan_ip", "vm_network"} & requested.keys()):
         async with serialize_server_runtime_mutation(uuid.UUID(int=0), db):
             return await _update_tunnel_client_locked(client_id, body, db)
     return await _update_tunnel_client_locked(client_id, body, db)
@@ -254,6 +254,15 @@ async def _update_tunnel_client_locked(
                 status_code=422,
                 detail="lan_ip must be a usable host address inside vm_network",
             )
+        if "vm_network" in changes or "lan_ip" in changes:
+            pinned = await db.scalars(select(GatewayLanClient.lan_ip).where(
+                GatewayLanClient.tunnel_client_id == client.id,
+                GatewayLanClient.egress_attachment_id.is_not(None),
+            ))
+            for source in pinned:
+                address = ipaddress.ip_address(source)
+                if address not in network or address in (lan_address, network.network_address, network.broadcast_address):
+                    raise HTTPException(409, f"Clear the egress pin for {source} before changing the gateway LAN")
     gateway_disabled = client.is_gateway and changes.get("is_gateway") is False
     if gateway_disabled:
         vpn_endpoint_id = await db.scalar(
@@ -293,6 +302,8 @@ async def _update_tunnel_client_locked(
         for row in lan_rows:
             row.egress_attachment_id = None
             row.egress_tunnel_server_ip_id = None
+            row.egress_exceptions = None
+            row.egress_applied = None
     for field, value in changes.items():
         setattr(client, field, value)
     if not changes:

@@ -6,12 +6,11 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/egress"
 	"github.com/wirewarp/agent/internal/executor"
 	"github.com/wirewarp/agent/internal/validate"
 	"github.com/wirewarp/agent/internal/wireguard"
@@ -77,6 +76,9 @@ func NewClient(cfg *config.Config, cfgPath string) (*ClientHandlers, error) {
 		}
 	}
 
+	if _, err := egress.Heal(cfg); err != nil {
+		log.Printf("[client] restore LAN egress: %v", err)
+	}
 	// Idempotently install the reboot-safe routing-restore unit on every
 	// startup. See the same hook in NewServer for why this can't be
 	// limited to fresh wg_attach calls.
@@ -306,7 +308,13 @@ func (h *ClientHandlers) handleWGDetach(raw json.RawMessage) (string, error) {
 		}
 	}
 
-	saved := h.cfg.Snapshot().FindAttachment(p.AttachmentID, iface)
+	snapshot := h.cfg.Snapshot()
+	saved := snapshot.FindAttachment(p.AttachmentID, iface)
+	for _, pin := range snapshot.LANEgress {
+		if pin.Interface == iface {
+			return "", fmt.Errorf("clear LAN egress pins before detaching %s", iface)
+		}
+	}
 	if saved != nil {
 		gwCfg := h.buildGatewayConfig(saved)
 		if err := wireguard.TeardownGatewayRouting(gwCfg); err != nil {
@@ -351,63 +359,18 @@ func (h *ClientHandlers) handleWGDetach(raw json.RawMessage) (string, error) {
 	return fmt.Sprintf("attachment %s detached", iface), nil
 }
 
-// lanEgressIPRulePriority is the ip rule priority used for per-LAN-host
-// egress pinning. Sits well below the per-attachment fwmark rules (which
-// start at 30000) so the explicit "from <lan_ip>" match takes precedence
-// for the first packet of a NEW outbound flow (when the conntrack mark
-// hasn't been set yet by a returning reply).
-const lanEgressIPRulePriority = "5000"
-
-type setLANEgressParams struct {
-	LANIP        string `json:"lan_ip"`
-	RouteTableID int    `json:"route_table_id"` // 0 = clear pin
-	WGInterface  string `json:"wg_interface"`   // informational, not used by the rule
-}
-
 func (h *ClientHandlers) handleSetLANEgress(raw json.RawMessage) (string, error) {
-	var p setLANEgressParams
+	var p struct {
+		LANIP string `json:"lan_ip"`
+		config.EgressPin
+	}
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", fmt.Errorf("parse params: %w", err)
-	}
-	if p.LANIP == "" {
-		return "", fmt.Errorf("lan_ip is required")
-	}
-	if err := validate.IPv4(p.LANIP); err != nil {
 		return "", err
 	}
-	if p.WGInterface != "" {
-		if err := validate.Interface(p.WGInterface); err != nil {
-			return "", err
-		}
+	if err := egress.Set(h.cfg, h.cfgPath, p.LANIP, p.EgressPin); err != nil {
+		return "", err
 	}
-
-	// Always remove any existing rule for this LAN IP at our priority. ip
-	// rule del is idempotent (returns non-zero if absent); we don't care.
-	for {
-		cmd := exec.Command(
-			"ip", "rule", "del",
-			"from", p.LANIP, "priority", lanEgressIPRulePriority,
-		)
-		if cmd.Run() != nil {
-			break
-		}
-	}
-
-	if p.RouteTableID == 0 {
-		return fmt.Sprintf("egress pin for %s cleared", p.LANIP), nil
-	}
-
-	tableID := strconv.Itoa(p.RouteTableID)
-	out, err := exec.Command(
-		"ip", "rule", "add",
-		"from", p.LANIP,
-		"table", tableID,
-		"priority", lanEgressIPRulePriority,
-	).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("ip rule add: %w — %s", err, out)
-	}
-	return fmt.Sprintf("egress pinned: %s -> table %s (%s)", p.LANIP, tableID, p.WGInterface), nil
+	return fmt.Sprintf("LAN egress %s reconciled", p.LANIP), nil
 }
 
 type updateEndpointParams struct {

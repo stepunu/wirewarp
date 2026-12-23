@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 
 from app.database import engine, Base, SessionLocal
 from app.realtime.bus import bus
-from app.realtime.events import emit_agent_changed
+from app.realtime.events import emit_agent_changed, emit_lan_client_changed
 from app.routers import auth, agents, tunnel_servers, tunnel_clients, tunnel_client_attachments, lan_clients, port_forwards, service_templates, settings, tunnel_server_ips, audit, users, oidc, ldap as ldap_router, vpn_endpoints, vpn_profiles, security, nodes, edge, edge_node
 from app.websocket.hub import manager
 from app.websocket.handlers import dispatch
@@ -231,7 +231,19 @@ async def agent_websocket(websocket: WebSocket):
                     agent = result.scalar_one_or_none()
                     if agent:
                         agent.status = "disconnected"
+                        if agent.type == "client":
+                            from sqlalchemy import update
+                            from app.models.gateway_lan_client import GatewayLanClient
+                            await db.execute(
+                                update(GatewayLanClient)
+                                .where(GatewayLanClient.tunnel_client_id.in_(
+                                    select(TunnelClient.id).where(TunnelClient.agent_id == agent.id)
+                                ))
+                                .values(egress_applied=None)
+                            )
                         await db.commit()
+                        if agent.type == "client":
+                            emit_lan_client_changed()
                         emit_agent_changed()
 
 

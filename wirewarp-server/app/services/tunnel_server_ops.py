@@ -418,6 +418,7 @@ async def dispatch_set_lan_egress(
     lan_ip: str,
     attachment: TunnelClientAttachment | None,
     db: AsyncSession,
+    exceptions: list[str] | None = None,
 ) -> tuple[bool, str]:
     """Tell the gateway agent to install (or clear) an egress-pin ip rule
     for one LAN host. attachment=None clears the pin.
@@ -426,6 +427,8 @@ async def dispatch_set_lan_egress(
     if attachment is not None:
         params["route_table_id"] = attachment.route_table_id
         params["wg_interface"] = attachment.wg_interface
+        if exceptions:
+            params["exceptions"] = exceptions
     else:
         params["route_table_id"] = 0  # 0 = clear
     sent, cmd_id = await send_command(

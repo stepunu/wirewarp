@@ -193,6 +193,7 @@ async def _replay_normal_runtime(agent_id, db):
             )
         ).scalars().all()
         for lan_client in lan_clients:
+            lan_client.egress_applied = None
             attachment = (
                 attachment_map.get(lan_client.egress_attachment_id)
                 if client_row.is_gateway
@@ -203,6 +204,7 @@ async def _replay_normal_runtime(agent_id, db):
                 lan_client.lan_ip,
                 attachment,
                 db,
+                lan_client.egress_exceptions,
             )
         if lan_clients:
             logger.info(

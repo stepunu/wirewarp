@@ -49,7 +49,8 @@ type Config struct {
 
 	// Multi-attachment client state (mode=client). Replaces the legacy
 	// single-peer Client field; older configs are migrated transparently.
-	Attachments []AttachmentState `yaml:"attachments,omitempty"`
+	Attachments []AttachmentState    `yaml:"attachments,omitempty"`
+	LANEgress   map[string]EgressPin `yaml:"lan_egress,omitempty"`
 
 	// Road-warrior VPN endpoints hosted on this agent (gateway clients
 	// only — the server doesn't run end-user wg). One row per
@@ -126,6 +127,12 @@ type VpnEndpointState struct {
 	VpnNetwork  string   `yaml:"vpn_network"`
 	VpnServerIP string   `yaml:"vpn_server_ip"`
 	DNSServers  []string `yaml:"dns_servers,omitempty"`
+}
+
+type EgressPin struct {
+	Table      int      `json:"route_table_id" yaml:"route_table_id"`
+	Interface  string   `json:"wg_interface" yaml:"wg_interface"`
+	Exceptions []string `json:"exceptions,omitempty" yaml:"exceptions,omitempty"`
 }
 
 // AttachmentState holds the agent-side state for one peering between this
@@ -259,6 +266,7 @@ func (c *Config) UpdateAndSave(path string, mutate func(*Config) error) error {
 	c.SiteLinkGuardPeers, c.SiteLinkRoutes = next.SiteLinkGuardPeers, next.SiteLinkRoutes
 	c.SiteLinkTeardown = next.SiteLinkTeardown
 	c.UpdateReceipt = next.UpdateReceipt
+	c.LANEgress = next.LANEgress
 	c.Attachments, c.VpnEndpoints, c.LegacyClient = next.Attachments, next.VpnEndpoints, next.LegacyClient
 	return nil
 }
@@ -286,6 +294,13 @@ func (c *Config) cloneUnlocked() *Config {
 		SiteLinkGuardPeers: cloneSiteLinkPeers(c.SiteLinkGuardPeers), SiteLinkRoutes: append([]SiteLinkRoute(nil), c.SiteLinkRoutes...),
 		Attachments:  append([]AttachmentState(nil), c.Attachments...),
 		VpnEndpoints: append([]VpnEndpointState(nil), c.VpnEndpoints...),
+	}
+	if c.LANEgress != nil {
+		out.LANEgress = make(map[string]EgressPin, len(c.LANEgress))
+		for ip, pin := range c.LANEgress {
+			pin.Exceptions = append([]string(nil), pin.Exceptions...)
+			out.LANEgress[ip] = pin
+		}
 	}
 	if c.Server != nil {
 		value := *c.Server
