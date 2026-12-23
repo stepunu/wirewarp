@@ -420,6 +420,11 @@ export const lanClients = {
         body: JSON.stringify({ egress_attachment_id, egress_tunnel_server_ip_id }),
       },
     ),
+  setEgressExceptions: (tunnelClientId: string, lanClientId: string, egress_exceptions: string[]) =>
+    request<import('./types').LanClient>(
+      `/tunnel-clients/${tunnelClientId}/lan-clients/${lanClientId}`,
+      { method: 'PATCH', body: JSON.stringify({ egress_exceptions }) },
+    ),
   updateMeta: (
     tunnelClientId: string,
     lanClientId: string,

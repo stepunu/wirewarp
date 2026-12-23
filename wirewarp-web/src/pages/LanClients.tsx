@@ -21,6 +21,8 @@ import {
   relTime,
 } from '../components/ui'
 import { Ic } from '../components/icons'
+import { EgressPolicy } from '../components/EgressPolicy'
+import { useRole } from '../hooks/useRole'
 import { useToast } from '../components/Toasts'
 import type { DnsRecordRef, LanClient, PortForward, TunnelClient, TunnelClientAttachment, TunnelServer } from '../lib/types'
 
@@ -83,6 +85,7 @@ export default function LanClients() {
   const [dnsEditing, setDnsEditing] = useState<LanClient | null>(null)
   const [metaEditing, setMetaEditing] = useState<LanClient | null>(null)
   const filterRef = useRef<HTMLInputElement>(null)
+  const { canMutate } = useRole()
 
   const settingsQ = useQuery({ queryKey: ['settings'], queryFn: settingsApi.get })
   const dnsConfigured = !!(settingsQ.data && settingsQ.data.dns_provider && settingsQ.data.cloudflare_token_set)
@@ -343,7 +346,7 @@ export default function LanClients() {
                   borderTop: '1px solid var(--border-soft)',
                   padding: 14,
                   display: 'grid',
-                  gridTemplateColumns: '180px 1fr',
+                  gridTemplateColumns: 'min(28%, 180px) minmax(0, 1fr)',
                   gap: 14,
                   alignItems: 'start',
                 }}
@@ -353,11 +356,15 @@ export default function LanClients() {
                 </span>
                 <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                   <Select
+                    aria-label={`Egress for ${lc.lan_ip}`}
                     value={makeEgressValue(lc)}
                     onChange={(e) => setEgress.mutate({ lc, value: e.target.value })}
-                    disabled={setEgress.isPending}
+                    disabled={!canMutate || setEgress.isPending}
                   >
                     <option value="">home ISP (default)</option>
+                    {pin && !lc.egress_tunnel_server_ip_id && !!pin.server?.ips.length && (
+                      <option value={makeEgressValue(lc)}>{agentName(pin.server.agent_id)} (automatic IP)</option>
+                    )}
                     {gw?.attachments.flatMap((att) =>
                       attachmentOptions(att).map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -366,6 +373,7 @@ export default function LanClients() {
                       )),
                     )}
                   </Select>
+                  <EgressPolicy client={lc} disabled={setEgress.isPending} />
                   {(() => {
                     const pinnedIp = lc.egress_tunnel_server_ip_id
                       ? pin?.server?.ips.find((i) => i.id === lc.egress_tunnel_server_ip_id)?.address
@@ -373,7 +381,7 @@ export default function LanClients() {
                     if (!pinnedIp) return null
                     return (
                       <span className="mono" style={{ fontSize: 11, color: 'var(--fg-3)' }}>
-                        outbound appears as {pinnedIp}
+                        selected public IP {pinnedIp}
                       </span>
                     )
                   })()}
@@ -497,7 +505,9 @@ export default function LanClients() {
             </div>
           )
         })}
-        {filtered.length === 0 && (
+        {lanQ.isLoading && <p>Loading LAN clients...</p>}
+        {lanQ.isError && <p role="alert" style={{ color: 'var(--err)' }}>Could not load LAN clients. {lanQ.error.message}</p>}
+        {lanQ.isSuccess && filtered.length === 0 && (
           <div className="empty">
             <div className="glyph">
               <Ic.host s={16} />

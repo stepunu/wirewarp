@@ -102,6 +102,8 @@ export interface LanClient {
   bytes_recent: number
   egress_attachment_id: string | null
   egress_tunnel_server_ip_id: string | null
+  egress_exceptions: string[] | null
+  egress_applied: boolean | null
   dns_record_ids: DnsRecordRef[] | null
   created_at: string
 }

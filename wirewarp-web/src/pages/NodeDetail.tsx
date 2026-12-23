@@ -15,6 +15,7 @@ import {
 } from '../lib/api'
 import { Badge, Button, Dialog, Field, Input, KV, Select, Stat, StatusDot, Tabs, Toggle, relTime } from '../components/ui'
 import { Ic } from '../components/icons'
+import { EgressPolicy } from '../components/EgressPolicy'
 import { WgPeerTable } from '../components/WgPeerTable'
 import { NodeAcmeEndpoint } from '../components/NodeAcmeEndpoint'
 import { NodeLifecycleActions, ServerConfigurationPanel } from '../components/NodeManagement'
@@ -2137,7 +2138,7 @@ function GatewayLanPanel({
     return agents.find((agent) => agent.id === agentId)?.name || agentId.slice(0, 8)
   }
 
-  function egressOptions(): { value: string; label: string }[] {
+  function egressOptions(lanClient: LanClient): { value: string; label: string }[] {
     if (!client) return []
     return client.attachments.flatMap((attachment) => {
       const server = servers.find((candidate) => candidate.id === attachment.tunnel_server_id)
@@ -2148,10 +2149,14 @@ function GatewayLanPanel({
           label: `${server?.primary_ip || server?.tunnel_network || 'unknown endpoint'} (${attachment.wg_interface}, ${name})`,
         }]
       }
-      return server.ips.map((ip) => ({
+      const options = server.ips.map((ip) => ({
         value: `${attachment.id}|${ip.id}`,
         label: `${ip.address}${ip.is_primary ? ' (primary)' : ''} via ${name}`,
       }))
+      if (lanClient.egress_attachment_id === attachment.id && !lanClient.egress_tunnel_server_ip_id) {
+        options.unshift({ value: `${attachment.id}|`, label: `${name} (automatic IP)` })
+      }
+      return options
     })
   }
 
@@ -2162,7 +2167,8 @@ function GatewayLanPanel({
 
   function egressLabel(lanClient: LanClient): string {
     const value = egressValue(lanClient)
-    return egressOptions().find((option) => option.value === value)?.label || 'home ISP (default)'
+    if (!value) return 'home ISP (default)'
+    return egressOptions(lanClient).find((option) => option.value === value)?.label || 'Unknown attachment'
   }
 
   if (error) {
@@ -2189,7 +2195,7 @@ function GatewayLanPanel({
             Could not load LAN clients: {lanQ.error.message}
           </div>
         )}
-        {!lanQ.isLoading && lanClients.length === 0 && (
+        {lanQ.isSuccess && lanClients.length === 0 && (
           <div style={{ color: 'var(--fg-3)', fontSize: 12 }}>
             No LAN hosts have forwarded traffic through this gateway yet.
           </div>
@@ -2215,15 +2221,17 @@ function GatewayLanPanel({
                 <span className="mono" style={{ color: 'var(--fg-3)', fontSize: 11 }}>{lanClient.mac || 'no MAC'}</span>
                 <span style={{ color: 'var(--fg-3)', fontSize: 11 }}>seen {relTime(lanClient.last_seen)}</span>
               </div>
+              {mode === 'egress' && <EgressPolicy client={lanClient} disabled={setEgress.isPending} />}
               {mode === 'egress' && (canMutate ? (
                 <Select
+                  aria-label={`Egress for ${lanClient.lan_ip}`}
                   value={egressValue(lanClient)}
                   disabled={setEgress.isPending}
                   onChange={(event) => setEgress.mutate({ lanClient, value: event.target.value })}
-                  style={{ minWidth: 260, maxWidth: '100%' }}
+                  style={{ minWidth: 0, maxWidth: '100%' }}
                 >
                   <option value="">home ISP (default)</option>
-                  {egressOptions().map((option) => (
+                  {egressOptions(lanClient).map((option) => (
                     <option key={option.value} value={option.value}>{option.label}</option>
                   ))}
                 </Select>
