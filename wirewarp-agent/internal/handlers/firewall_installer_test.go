@@ -44,7 +44,7 @@ func TestInstallerPreservesEnabledUFWBeforeMutation(t *testing.T) {
 			}
 		})
 	}
-	if !strings.Contains(source, `if [[ "$PRESERVE_UFW" == 1 ]]`) || strings.Contains(source, "netfilter-persistent iptables-persistent >/dev/null 2>&1 || true") {
-		t.Fatal("persistence package selection/failures not enforced")
+	if !strings.Contains(source, `if [[ "$PRESERVE_UFW" == 1 ]]`) || strings.Contains(source, "netfilter-persistent") || strings.Contains(source, "iptables-persistent") {
+		t.Fatal("installer must preserve UFW and avoid installing a global firewall loader")
 	}
 }

@@ -29,7 +29,7 @@ func TestOwnedFirewallRestoreUnitIsRequiredAndDurable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"After=local-fs.target ufw.service netfilter-persistent.service", "Before=network-pre.target sysinit.target", `ExecStart="/usr/local/bin/wirewarp-agent" --restore-routing --config "/etc/wirewarp/agent.yaml"`} {
+	for _, want := range []string{"After=local-fs.target ufw.service netfilter-persistent.service nftables.service", "Before=network-pre.target sysinit.target", `ExecStart="/usr/local/bin/wirewarp-agent" --restore-routing --config "/etc/wirewarp/agent.yaml"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatal("missing boot restore contract", want, string(data))
 		}

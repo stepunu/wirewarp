@@ -57,7 +57,7 @@ fi
 BINARY_URL="https://github.com/stepunu/wirewarp/raw/main/wirewarp-agent/dist/wirewarp-agent"
 SERVICE_URL="https://raw.githubusercontent.com/stepunu/wirewarp/main/wirewarp-agent/scripts/wirewarp-agent.service"
 
-# Choose persistence before stopping services or changing packages.
+# Check UFW compatibility before stopping services or changing packages.
 wirewarp_select_persistence() {
   local ufw_config="$1" ufw_defaults="$2" enabled manage
   PRESERVE_UFW=0
@@ -111,9 +111,6 @@ if command -v apt-get &>/dev/null; then
   apt-get install -y -qq curl wireguard-tools iptables iproute2 conntrack >/dev/null
   if [[ "$PRESERVE_UFW" == 1 ]]; then
     echo "==> Preserving UFW. WireWarp will use owned firewall persistence."
-  elif ! apt-get install -y -qq netfilter-persistent iptables-persistent; then
-    echo "Traditional firewall persistence installation failed. Resolve the package error before retrying." >&2
-    exit 1
   fi
 elif command -v dnf &>/dev/null; then
   dnf install -y -q curl wireguard-tools iptables iproute conntrack-tools >/dev/null

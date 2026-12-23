@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 )
 
 func TestServerMutationHandlersReturnPersistenceFailures(t *testing.T) {
@@ -21,6 +22,7 @@ func TestServerMutationHandlersReturnPersistenceFailures(t *testing.T) {
 	if err := os.WriteFile(iptablesPath, []byte(`#!/bin/sh
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 case " $* " in
+  *" -S " ) echo persist-failed; exit 2 ;;
   *" -C "*) exit 1 ;;
   *" -A "*|*" -I "*) exit 0 ;;
 esac
@@ -28,10 +30,7 @@ exit 0
 `), 0755); err != nil {
 		t.Fatalf("write iptables stub: %v", err)
 	}
-	netfilterPath := filepath.Join(binDir, "netfilter-persistent")
-	if err := os.WriteFile(netfilterPath, []byte("#!/bin/sh\necho persist-failed\nexit 2\n"), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
-	}
+	firewalltest.Install(t)
 	t.Setenv("PATH", binDir)
 	t.Setenv("COMMAND_LOG", commandLog)
 	h := &ServerHandlers{cfg: &config.Config{Server: &config.ServerState{

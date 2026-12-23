@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 	"github.com/wirewarp/agent/internal/wireguard"
 )
 
@@ -103,9 +104,10 @@ func TestFailedSaveWGAttachPreservesGatewayStateBeforeRouting(t *testing.T) {
 
 func TestSaveWGAttachIPTablesReturnsPersistenceFailure(t *testing.T) {
 	binDir := t.TempDir()
-	netfilterPath := filepath.Join(binDir, "netfilter-persistent")
-	if err := os.WriteFile(netfilterPath, []byte("#!/bin/sh\necho save-failed\nexit 2\n"), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
+	firewalltest.Install(t)
+	inventory := filepath.Join(binDir, "iptables")
+	if err := os.WriteFile(inventory, []byte("#!/bin/sh\necho save-failed\nexit 2\n"), 0755); err != nil {
+		t.Fatalf("write iptables inventory stub: %v", err)
 	}
 	t.Setenv("PATH", binDir)
 

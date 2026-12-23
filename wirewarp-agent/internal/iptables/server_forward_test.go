@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 )
 
 func TestRemoveForwardBothAbsentIsSuccess(t *testing.T) {
@@ -108,6 +110,16 @@ func installForwardIPTablesStub(t *testing.T, dnatPresent, forwardPresent bool, 
 	writeForwardState(t, forwardState, forwardPresent)
 	iptablesPath := filepath.Join(binDir, "iptables")
 	stub := `#!/bin/sh
+case "$*" in
+  "-w 5 -t filter -S")
+    if [ "$SAVE_FAIL_ONCE" = 1 ] && [ ! -f "$SAVE_COUNT" ]; then
+      : > "$SAVE_COUNT"
+      echo "save failed"
+      exit 2
+    fi
+    exit 0 ;;
+  "-w 5 -t mangle -S"|"-w 5 -t nat -S") exit 0 ;;
+esac
 printf '%s\n' "$*" >> "$IPTABLES_LOG"
 case "$*" in
   "-w 5 -t filter -S FORWARD") exit 0 ;;
@@ -161,21 +173,7 @@ exit 2
 	if err := os.WriteFile(iptablesPath, []byte(stub), 0755); err != nil {
 		t.Fatalf("write iptables stub: %v", err)
 	}
-	netfilterPath := filepath.Join(binDir, "netfilter-persistent")
-	netfilterStub := `#!/bin/sh
-count=0
-if [ -f "$SAVE_COUNT" ]; then read -r count < "$SAVE_COUNT"; fi
-count=$((count + 1))
-printf '%s\n' "$count" > "$SAVE_COUNT"
-if [ "$SAVE_FAIL_ONCE" = 1 ] && [ "$count" = 1 ]; then
-  echo "save failed"
-  exit 2
-fi
-exit 0
-`
-	if err := os.WriteFile(netfilterPath, []byte(netfilterStub), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
-	}
+	firewalltest.Install(t)
 	t.Setenv("PATH", binDir)
 	t.Setenv("IPTABLES_LOG", logPath)
 	t.Setenv("DNAT_STATE", dnatState)

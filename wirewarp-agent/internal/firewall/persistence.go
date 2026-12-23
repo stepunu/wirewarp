@@ -1,4 +1,4 @@
-// Package firewall persists only WireWarp-owned rules when UFW owns the host.
+// Package firewall persists only WireWarp-owned rules.
 package firewall
 
 import (
@@ -46,11 +46,32 @@ var defaultMu sync.RWMutex
 var defaultStore = &Store{Path: "/var/lib/wirewarp/firewall.json", UFWConfig: "/etc/ufw/ufw.conf", UFWDefaults: "/etc/default/ufw", Run: Run}
 
 func Configure(owner func() (string, string), unit func(context.Context) error, docker ...func(string, string) bool) {
-	defaultMu.Lock()
-	defer defaultMu.Unlock()
-	defaultStore = &Store{Path: "/var/lib/wirewarp/firewall.json", UFWConfig: "/etc/ufw/ufw.conf", UFWDefaults: "/etc/default/ufw", Owner: owner, UnitReady: unit, Run: Run}
+	store := &Store{Path: "/var/lib/wirewarp/firewall.json", UFWConfig: "/etc/ufw/ufw.conf", UFWDefaults: "/etc/default/ufw", Owner: owner, UnitReady: unit, Run: Run}
 	if len(docker) > 0 {
-		defaultStore.DockerAllowed = docker[0]
+		store.DockerAllowed = docker[0]
+	}
+	UseStore(store)
+	// Previous versions saved all host rules. A host loader can still replay
+	// those files before our journal, including untagged rules we cannot own.
+	for _, path := range []string{"/etc/iptables/rules.v4", "/etc/iptables/rules.v6"} {
+		if fi, err := os.Lstat(path); err == nil && fi.Size() > 0 {
+			log.Printf("[firewall] Found host snapshot %s. Check for stale rules before reloading the host firewall. WireWarp leaves this file unchanged.", path)
+		} else if err != nil && !os.IsNotExist(err) {
+			log.Printf("[firewall] Cannot check host snapshot %s: %v", path, err)
+		}
+	}
+}
+
+// UseStore selects the installation's persistence store and returns a reset function.
+func UseStore(store *Store) func() {
+	defaultMu.Lock()
+	previous := defaultStore
+	defaultStore = store
+	defaultMu.Unlock()
+	return func() {
+		defaultMu.Lock()
+		defaultStore = previous
+		defaultMu.Unlock()
 	}
 }
 func Save(ctx context.Context) error {
@@ -69,8 +90,7 @@ func Check(ctx context.Context) error {
 	defaultMu.RLock()
 	s := defaultStore
 	defaultMu.RUnlock()
-	_, err := s.ufw(ctx)
-	return err
+	return s.checkUFW(ctx)
 }
 
 // ValidateIdentity checks an existing journal without adopting or restoring it.
@@ -104,7 +124,7 @@ func Preflight(ctx context.Context, legacy map[string][]string) error {
 func (s *Store) Preflight(ctx context.Context, legacy map[string][]string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, err := s.ufw(ctx); err != nil {
+	if err := s.checkUFW(ctx); err != nil {
 		return err
 	}
 	var previous *Journal
@@ -162,25 +182,28 @@ func settings(path string) (map[string]string, error) {
 	}
 	return out, nil
 }
-func (s *Store) ufw(ctx context.Context) (bool, error) {
+func (s *Store) checkUFW(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conf, err := settings(s.UFWConfig)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read UFW enablement: %w", err)
+		return fmt.Errorf("read UFW enablement: %w", err)
 	}
 	if strings.ToLower(conf["ENABLED"]) != "yes" {
-		return false, nil
+		return nil
 	}
 	defaults, err := settings(s.UFWDefaults)
 	if err != nil {
-		return false, fmt.Errorf("read UFW persistence compatibility: %w", err)
+		return fmt.Errorf("read UFW persistence compatibility: %w", err)
 	}
 	if strings.ToLower(defaults["MANAGE_BUILTINS"]) != "no" {
-		return false, fmt.Errorf("active UFW requires MANAGE_BUILTINS=no for WireWarp persistence")
+		return fmt.Errorf("active UFW requires MANAGE_BUILTINS=no for WireWarp persistence")
 	}
-	return true, nil
+	return nil
 }
 func (s *Store) identity() (string, string, error) {
 	if s.Owner == nil {
@@ -241,38 +264,8 @@ func (s *Store) locked(ctx context.Context, fn func() error) error {
 func (s *Store) Save(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ufw, err := s.ufw(ctx)
-	if err != nil {
+	if err := s.checkUFW(ctx); err != nil {
 		return err
-	}
-	if !ufw {
-		out, err := s.runner(ctx, "", "netfilter-persistent", "save")
-		if err != nil {
-			return fmt.Errorf("netfilter-persistent save: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		// A successful traditional save replaces the authoritative inventory.
-		// Retire an owned journal so a later UFW enable cannot replay stale rules.
-		if _, err := os.Lstat(s.Path); os.IsNotExist(err) {
-			return nil
-		}
-		id, path, err := s.identity()
-		if err != nil {
-			return err
-		}
-		return s.locked(ctx, func() error {
-			if _, err := s.load(id, path); err != nil {
-				return err
-			}
-			if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			dir, err := os.Open(filepath.Dir(s.Path))
-			if err != nil {
-				return err
-			}
-			defer dir.Close()
-			return dir.Sync()
-		})
 	}
 	if s.UnitReady == nil {
 		return fmt.Errorf("owned firewall restore unit is not configured")
@@ -469,7 +462,7 @@ func (s *Store) capture(ctx context.Context, previous *Journal, preserveDeferred
 	for _, table := range []string{"filter", "mangle", "nat"} {
 		out, err := s.runner(ctx, "", "iptables", "-w", "5", "-t", table, "-S")
 		if err != nil {
-			return nil, fmt.Errorf("inspect owned firewall %s: %w", table, err)
+			return nil, fmt.Errorf("inspect owned firewall %s: %w: %s", table, err, strings.TrimSpace(string(out)))
 		}
 		data := Table{Parents: map[string]bool{}}
 		evidence := map[string]bool{}
@@ -540,12 +533,8 @@ func (s *Store) capture(ctx context.Context, previous *Journal, preserveDeferred
 func (s *Store) Restore(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ufw, err := s.ufw(ctx)
-	if err != nil {
+	if err := s.checkUFW(ctx); err != nil {
 		return err
-	}
-	if !ufw {
-		return nil
 	}
 	if _, err := os.Lstat(s.Path); os.IsNotExist(err) {
 		return nil

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wirewarp/agent/internal/config"
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 )
 
 func TestHandleReconcileLANSNATValidatesFullPayloadBeforeMutation(t *testing.T) {
@@ -56,11 +57,12 @@ printf 'iptables-save %s\n' "$*" >> "$MUTATION_LOG"
 `), 0755); err != nil {
 		t.Fatalf("write iptables-save stub: %v", err)
 	}
-	netfilterPersistent := filepath.Join(binDir, "netfilter-persistent")
-	if err := os.WriteFile(netfilterPersistent, []byte(`#!/bin/sh
-printf 'netfilter-persistent %s\n' "$*" >> "$MUTATION_LOG"
+	firewalltest.Install(t)
+	inventory := filepath.Join(binDir, "iptables")
+	if err := os.WriteFile(inventory, []byte(`#!/bin/sh
+printf 'iptables %s\n' "$*" >> "$MUTATION_LOG"
 `), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
+		t.Fatalf("write iptables inventory stub: %v", err)
 	}
 	t.Setenv("PATH", binDir)
 	t.Setenv("MUTATION_LOG", mutationLog)
@@ -80,7 +82,7 @@ printf 'netfilter-persistent %s\n' "$*" >> "$MUTATION_LOG"
 	if err != nil {
 		t.Fatalf("read mutation log: %v", err)
 	}
-	want := "iptables-save -t nat\nnetfilter-persistent save"
+	want := "iptables-save -t nat\niptables -w 5 -t filter -S\niptables -w 5 -t mangle -S\niptables -w 5 -t nat -S"
 	if strings.TrimSpace(string(data)) != want {
 		t.Fatalf("mutations\nwant %q\n got %q", want, strings.TrimSpace(string(data)))
 	}
@@ -92,9 +94,10 @@ func TestHandleReconcileLANSNATReturnsSaveFailure(t *testing.T) {
 	if err := os.WriteFile(iptablesSave, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatalf("write iptables-save stub: %v", err)
 	}
-	netfilterPersistent := filepath.Join(binDir, "netfilter-persistent")
-	if err := os.WriteFile(netfilterPersistent, []byte("#!/bin/sh\necho save failed\nexit 2\n"), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
+	firewalltest.Install(t)
+	inventory := filepath.Join(binDir, "iptables")
+	if err := os.WriteFile(inventory, []byte("#!/bin/sh\necho save failed\nexit 2\n"), 0755); err != nil {
+		t.Fatalf("write iptables inventory stub: %v", err)
 	}
 	t.Setenv("PATH", binDir)
 	h := &ServerHandlers{cfg: &config.Config{Server: &config.ServerState{

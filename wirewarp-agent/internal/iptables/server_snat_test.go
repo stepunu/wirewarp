@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 )
 
 func TestLANSNATDeleteRulesMatchesOwnedLegacyAndTaggedRules(t *testing.T) {
@@ -275,6 +277,17 @@ cat "$NAT_STATE"
 	}
 	iptablesPath := filepath.Join(binDir, "iptables")
 	if err := os.WriteFile(iptablesPath, []byte(`#!/bin/sh
+case "$*" in
+  "-w 5 -t filter -S")
+    count=0
+    if [ -f "$SAVE_COUNT" ]; then read -r count < "$SAVE_COUNT"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$SAVE_COUNT"
+    if [ "$count" = "$FAIL_SAVE_AT" ]; then echo save failed; exit 2; fi
+    exit 0 ;;
+  "-w 5 -t mangle -S") exit 0 ;;
+  "-w 5 -t nat -S") cat "$NAT_STATE"; exit 0 ;;
+esac
 if [ "$1" != "-t" ] || [ "$2" != "nat" ]; then exit 64; fi
 action="$3"
 chain="$4"
@@ -336,20 +349,7 @@ exit 64
 `), 0755); err != nil {
 		t.Fatalf("write iptables stub: %v", err)
 	}
-	netfilterPersistent := filepath.Join(binDir, "netfilter-persistent")
-	if err := os.WriteFile(netfilterPersistent, []byte(`#!/bin/sh
-count=0
-if [ -f "$SAVE_COUNT" ]; then read -r count < "$SAVE_COUNT"; fi
-count=$((count + 1))
-printf '%s\n' "$count" > "$SAVE_COUNT"
-if [ "$count" = "$FAIL_SAVE_AT" ]; then
-  echo save failed
-  exit 2
-fi
-exit 0
-`), 0755); err != nil {
-		t.Fatalf("write netfilter-persistent stub: %v", err)
-	}
+	firewalltest.Install(t)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 	t.Setenv("NAT_STATE", statePath)
 	t.Setenv("DELETE_COUNT", deleteCountPath)

@@ -119,53 +119,84 @@ func TestPersistenceRejectsUnsafeUFWAndUnitFailure(t *testing.T) {
 	}
 }
 
-func TestTraditionalPersistenceStillReportsSaveFailure(t *testing.T) {
-	s, _, _ := testStore(t)
-	if err := os.WriteFile(s.UFWConfig, []byte("ENABLED=no\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s.Run = func(ctx context.Context, input, binary string, args ...string) ([]byte, error) {
-		if binary != "netfilter-persistent" || strings.Join(args, " ") != "save" {
-			t.Fatal(binary, args)
-		}
-		return []byte("disk error"), errors.New("exit 1")
-	}
-	if err := s.Save(context.Background()); err == nil || !strings.Contains(err.Error(), "disk error") {
-		t.Fatal(err)
-	}
-}
-
-func TestTraditionalTransitionIgnoresThenRetiresOldJournal(t *testing.T) {
+func TestNonUFWBootRestoresOnlyTaggedRules(t *testing.T) {
 	s, tables, calls := testStore(t)
-	tables["filter"] += "-A FORWARD -i wg0 -o eth0 -m comment --comment wirewarp-gateway-forward -j ACCEPT\n"
+	s.UFWConfig = filepath.Join(t.TempDir(), "absent")
+	foreign := "-N KNOTOPS_FWD\n-A FORWARD -j KNOTOPS_FWD\n-A KNOTOPS_FWD -i wg-knotops -j DROP\n"
+	owned := "-A FORWARD -i wg0 -o eth0 -m comment --comment wirewarp-gateway-forward -j ACCEPT\n"
+	tables["filter"] = foreign + owned
+	tables["nat"] += "-A POSTROUTING -o eth0 -j MASQUERADE\n"
 	if err := s.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(s.UFWConfig, []byte("ENABLED=no\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	tables["filter"] = foreign
 	*calls = nil
 	if err := s.Restore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 0 {
-		t.Fatal("stale journal replayed with traditional backend", *calls)
+	want := "*filter\n" + strings.Replace(owned, "-A", "-I", 1) + "COMMIT\n"
+	if len(*calls) != 5 || (*calls)[3] != "iptables-restore --test --wait 5 --noflush\n"+want || (*calls)[4] != "iptables-restore --wait 5 --noflush\n"+want {
+		t.Fatal("unexpected restore transaction", *calls)
 	}
+}
+
+func TestNonUFWCaptureFailurePreservesJournal(t *testing.T) {
+	s, _, _ := testStore(t)
+	s.UFWConfig = filepath.Join(t.TempDir(), "absent")
 	if err := s.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(s.Path); !os.IsNotExist(err) {
-		t.Fatal("old journal not retired", err)
+	before, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Run = func(ctx context.Context, input, binary string, args ...string) ([]byte, error) {
+		if binary != "iptables" {
+			t.Fatal(binary, args)
+		}
+		return []byte("read error"), errors.New("exit 1")
+	}
+	if err := s.Save(context.Background()); err == nil || !strings.Contains(err.Error(), "read error") {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(s.Path); err != nil || string(after) != string(before) {
+		t.Fatal("damaged journal after failed capture", err)
+	}
+}
+
+func TestOwnedPersistenceAcrossUFWTransitions(t *testing.T) {
+	s, tables, calls := testStore(t)
+	foreign := "-N WG_DNS_FWD\n-A FORWARD -j WG_DNS_FWD\n-A WG_DNS_FWD -i wg-dns -j DROP\n"
+	owned := "-A FORWARD -i wg0 -o eth0 -m comment --comment wirewarp-gateway-forward -j ACCEPT\n"
+	tables["filter"] += foreign + owned
+	if err := s.Save(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.UFWConfig, []byte("ENABLED=no\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A legacy host snapshot may have replayed two copies before the agent.
+	tables["filter"] += owned
+	*calls = nil
+	if err := s.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	apply := (*calls)[len(*calls)-1]
+	if !strings.HasPrefix(apply, "iptables-restore --wait 5 --noflush") || strings.Contains(apply, "WG_DNS") || strings.Count(apply, "-D FORWARD") != 2 || strings.Count(apply, "-I FORWARD") != 1 {
+		t.Fatal(apply)
+	}
+	tables["filter"] = foreign
+	if err := s.Save(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(s.UFWConfig, []byte("ENABLED=yes\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	*calls = nil
 	if err := s.Restore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 0 {
-		t.Fatal("retired inventory revived", *calls)
+	if len(*calls) != 11 || strings.Contains(strings.Join(*calls, "\n"), "netfilter-persistent") {
+		t.Fatal("stale inventory replayed or global save attempted", *calls)
 	}
 }
 

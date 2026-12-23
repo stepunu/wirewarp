@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/wirewarp/agent/internal/firewall/firewalltest"
 	"time"
 
 	"github.com/wirewarp/agent/internal/config"
@@ -128,27 +130,29 @@ func TestSiteTeardownPersistenceInvokesExistingSaveMechanism(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "arguments")
 	program := []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$SITE_PERSIST_LOG\"\nexit 1\n")
-	if err := os.WriteFile(filepath.Join(dir, "netfilter-persistent"), program, 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), program, 0700); err != nil {
 		t.Fatal(err)
 	}
+	firewalltest.Install(t)
 	t.Setenv("PATH", dir)
 	t.Setenv("SITE_PERSIST_LOG", logPath)
 	if err := persistSiteFirewall(context.Background()); err == nil {
 		t.Fatal("save failure hidden")
 	}
 	args, err := os.ReadFile(logPath)
-	if err != nil || strings.TrimSpace(string(args)) != "save" {
+	if err != nil || strings.TrimSpace(string(args)) != "-w 5 -t filter -S" {
 		t.Fatalf("unexpected persistence invocation: %v %s", err, args)
 	}
 }
 
-func TestSiteTeardownPersistenceCancellationStopsPluginChild(t *testing.T) {
+func TestSiteTeardownPersistenceCancellationStopsInventoryChild(t *testing.T) {
 	dir := t.TempDir()
 	pidPath := filepath.Join(dir, "child.pid")
 	program := []byte("#!/bin/sh\n/bin/sleep 30 &\necho \"$!\" > \"$SITE_CHILD_PID\"\nwait\n")
-	if err := os.WriteFile(filepath.Join(dir, "netfilter-persistent"), program, 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), program, 0700); err != nil {
 		t.Fatal(err)
 	}
+	firewalltest.Install(t)
 	t.Setenv("PATH", dir)
 	t.Setenv("SITE_CHILD_PID", pidPath)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -166,7 +170,7 @@ func TestSiteTeardownPersistenceCancellationStopsPluginChild(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if pid <= 0 {
-		t.Fatal("plugin child did not start")
+		t.Fatal("inventory child did not start")
 	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
@@ -184,7 +188,7 @@ func TestSiteTeardownPersistenceCancellationStopsPluginChild(t *testing.T) {
 		t.Fatal("cancelled save did not exit")
 	}
 	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil && !strings.Contains(string(data), ") Z ") {
-		t.Fatalf("cancelled plugin child still runs: PID %d", pid)
+		t.Fatalf("cancelled inventory child still runs: PID %d", pid)
 	}
 }
 
