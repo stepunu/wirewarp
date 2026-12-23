@@ -17,6 +17,64 @@ import (
 // whitelist (e.g. the homelab Ansible role's 99-local-whitelist.yaml).
 const crowdSecWhitelistFile = "/etc/crowdsec/parsers/s02-enrich/99-wirewarp-whitelist.yaml"
 
+// Older versions wrote the same whitelist for pre-existing and newly
+// installed services. Only a fresh install establishes service ownership.
+const crowdSecOwnerMarker = "wirewarp-installed crowdsec.service\n"
+
+func (h *EdgeHandlers) crowdSecOwnerPath() string {
+	return filepath.Join(filepath.Dir(h.cfgPath), "crowdsec.owner")
+}
+
+func (h *EdgeHandlers) recordCrowdSecInstall() error {
+	return os.WriteFile(h.crowdSecOwnerPath(), []byte(crowdSecOwnerMarker), 0600)
+}
+
+func checkCrowdSecAbsent(ctx context.Context) error {
+	out, err := edgeSystemctl(ctx, "show", "crowdsec.service", "--property=LoadState", "--value")
+	if err != nil {
+		return fmt.Errorf("inspect existing CrowdSec service: %w: %s", err, out)
+	}
+	if strings.TrimSpace(string(out)) != "not-found" {
+		return fmt.Errorf("CrowdSec service exists without cscli. Repair the existing installation before enabling Edge")
+	}
+	return nil
+}
+
+func (h *EdgeHandlers) ensureCrowdSecRunning(ctx context.Context) error {
+	owned, err := h.ownedService("crowdsec")
+	if err != nil {
+		return fmt.Errorf("inspect CrowdSec ownership: %w", err)
+	}
+	if !owned {
+		if out, err := edgeSystemctl(ctx, "is-active", "crowdsec"); err != nil {
+			return fmt.Errorf("externally managed CrowdSec must be running: %w: %s", err, out)
+		}
+		return nil
+	}
+	if out, err := edgeSystemctl(ctx, "enable", "--now", "crowdsec"); err != nil {
+		return fmt.Errorf("enable CrowdSec: %w: %s", err, out)
+	}
+	return nil
+}
+
+func (h *EdgeHandlers) reloadCrowdSec(ctx context.Context) error {
+	owned, err := h.ownedService("crowdsec")
+	if err != nil {
+		return fmt.Errorf("inspect CrowdSec ownership: %w", err)
+	}
+	out, err := edgeSystemctl(ctx, "reload", "crowdsec")
+	if err == nil {
+		return nil
+	}
+	if !owned {
+		return fmt.Errorf("reload externally managed CrowdSec: %w: %s", err, out)
+	}
+	if out2, err2 := edgeSystemctl(ctx, "restart", "crowdsec"); err2 != nil {
+		return fmt.Errorf("reload and restart CrowdSec: %w / %v\n%s\n%s", err, err2, out, out2)
+	}
+	return nil
+}
+
 // crowdSecInstallTimeout is the upper bound for the whole install
 // sequence (apt update + install + cscli register + collections + hub
 // upgrade). Generous because apt + cscli network ops can be slow on
@@ -50,8 +108,19 @@ func (h *EdgeHandlers) handleCrowdSecInstall(raw json.RawMessage) (string, error
 
 	already := resolveCSCli() != ""
 	if already {
+		owned, err := h.ownedService("crowdsec")
+		if err != nil {
+			return "", fmt.Errorf("inspect CrowdSec ownership: %w", err)
+		}
+		if !owned {
+			out, err := h.handleCrowdSecSyncWhitelist(raw)
+			return "Externally managed CrowdSec. " + out, err
+		}
 		logf("cscli already present — skipping apt install")
 	} else {
+		if err := checkCrowdSecAbsent(ctx); err != nil {
+			return "", err
+		}
 		if err := assertDebianFamily(); err != nil {
 			return "", fmt.Errorf("install precheck: %w", err)
 		}
@@ -77,12 +146,12 @@ func (h *EdgeHandlers) handleCrowdSecInstall(raw json.RawMessage) (string, error
 		}
 		logBuf.WriteString(tail(out, 8))
 
-		logf("==> systemctl enable --now crowdsec")
-		if out, err := runCmd(ctx, "systemctl", "enable", "--now", "crowdsec"); err != nil {
-			return logBuf.String(), fmt.Errorf("enable crowdsec: %w\n%s", err, out)
-		} else {
-			logBuf.WriteString(string(out))
+		if err := h.recordCrowdSecInstall(); err != nil {
+			return logBuf.String(), fmt.Errorf("record CrowdSec ownership: %w", err)
 		}
+	}
+	if err := h.ensureCrowdSecRunning(ctx); err != nil {
+		return logBuf.String(), err
 	}
 
 	// CAPI registration is idempotent: re-running on an already-
@@ -122,11 +191,8 @@ func (h *EdgeHandlers) handleCrowdSecInstall(raw json.RawMessage) (string, error
 	}
 
 	logf("==> systemctl reload crowdsec")
-	if out, err := runCmd(ctx, "systemctl", "reload", "crowdsec"); err != nil {
-		// Some packaged units only support restart; fall through.
-		if out2, err2 := runCmd(ctx, "systemctl", "restart", "crowdsec"); err2 != nil {
-			return logBuf.String(), fmt.Errorf("reload+restart crowdsec: %w / %v\n%s\n%s", err, err2, out, out2)
-		}
+	if err := h.reloadCrowdSec(ctx); err != nil {
+		return logBuf.String(), err
 	}
 
 	// Surface the post-install service state in the command output so an
@@ -157,15 +223,13 @@ func (h *EdgeHandlers) handleCrowdSecSyncWhitelist(raw json.RawMessage) (string,
 	if resolveCSCli() == "" {
 		return "", fmt.Errorf("cscli not installed — run crowdsec_install first")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	if err := writeWhitelist(p); err != nil {
 		return "", fmt.Errorf("write whitelist: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if out, err := runCmd(ctx, "systemctl", "reload", "crowdsec"); err != nil {
-		if out2, err2 := runCmd(ctx, "systemctl", "restart", "crowdsec"); err2 != nil {
-			return "", fmt.Errorf("reload+restart crowdsec: %w / %v\n%s\n%s", err, err2, out, out2)
-		}
+	if err := h.reloadCrowdSec(ctx); err != nil {
+		return "", err
 	}
 	// Refresh the snapshot — total_decisions / version may have moved
 	// since the last 5-min cycle. Same async pattern as the install

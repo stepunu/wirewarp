@@ -591,9 +591,9 @@ func (h *EdgeHandlers) handleCrowdSecAppSecEnable(raw json.RawMessage) (string, 
 		}
 	}
 
-	logf("==> systemctl restart crowdsec")
-	if out, err := runCmd(ctx, "systemctl", "restart", "crowdsec"); err != nil {
-		logf("WARN: restart crowdsec: %v\n%s", err, tail(out, 4))
+	logf("==> reload CrowdSec AppSec configuration")
+	if err := h.reloadCrowdSec(ctx); err != nil {
+		return logBuf.String(), err
 	}
 
 	go h.EmitCrowdSecNow()

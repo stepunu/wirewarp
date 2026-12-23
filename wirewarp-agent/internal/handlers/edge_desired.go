@@ -365,9 +365,11 @@ func (h *EdgeHandlers) reconcileDesiredEdge(ctx context.Context) error {
 	whitelist := h.desiredWhitelist()
 	if resolveCSCli() == "" {
 		raw, _ := json.Marshal(whitelist)
-		if _, err := h.handleCrowdSecInstall(raw); err != nil && firstErr == nil {
-			firstErr = err
+		if _, err := h.handleCrowdSecInstall(raw); err != nil {
+			return err
 		}
+	} else if err := h.ensureCrowdSecRunning(ctx); err != nil {
+		return err
 	}
 
 	if usesWAF {
