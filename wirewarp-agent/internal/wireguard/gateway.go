@@ -33,7 +33,7 @@ type GatewayConfig struct {
 	GatewayLANIP    string // this machine's LAN IP
 	LANNetwork      string // e.g. "192.168.1.0/24"
 	WGSubnet        string // attachment's tunnel /24, e.g. "10.21.0.0/24"
-	IsGateway       bool   // gateway-mode flag (controls Docker compat rules)
+	IsGateway       bool   // controls gateway redirects and Docker compatibility
 
 	// Per-attachment routing knobs allocated by the control server.
 	Fwmark        string // "0x101", "0x102", ...
@@ -61,7 +61,7 @@ func ApplyGatewayRouting(cfg GatewayConfig) error {
 	if err := ensureRTTableEntry(cfg.RouteTableID, cfg.routeTableName()); err != nil {
 		return fmt.Errorf("rt_tables: %w", err)
 	}
-	if err := applySysctl(cfg.TunnelIface, cfg.LANIface); err != nil {
+	if _, err := ensureSysctls(cfg); err != nil {
 		return fmt.Errorf("sysctl: %w", err)
 	}
 	if err := EnsureOutputConnmark(); err != nil {
@@ -94,8 +94,8 @@ func ApplyGatewayRouting(cfg GatewayConfig) error {
 }
 
 // TeardownGatewayRouting removes the per-attachment routes / rules /
-// iptables entries added by ApplyGatewayRouting. The global OUTPUT CONNMARK
-// restore rule is left in place — other attachments may still depend on it.
+// iptables entries added by ApplyGatewayRouting. Other attachments can still
+// depend on the shared sysctls and global OUTPUT CONNMARK restore rule.
 func TeardownGatewayRouting(cfg GatewayConfig) error {
 	if cfg.IsGateway {
 		if err := RemoveGatewayOnlyRules(cfg); err != nil {
@@ -232,25 +232,30 @@ func ensureRTTableEntry(tableID, tableName string) error {
 	return err
 }
 
-func applySysctl(tunnelIface, lanIface string) error {
-	settings := [][]string{
+func (cfg GatewayConfig) sysctls() [][2]string {
+	settings := [][2]string{
 		{"net.ipv4.ip_forward", "1"},
 		{"net.ipv4.conf.all.rp_filter", "0"},
 		{"net.ipv4.conf.default.rp_filter", "0"},
 	}
-	if lanIface != "" {
-		settings = append(settings, []string{"net.ipv4.conf." + lanIface + ".rp_filter", "0"})
-	}
-	if tunnelIface != "" {
-		settings = append(settings, []string{"net.ipv4.conf." + tunnelIface + ".rp_filter", "0"})
-	}
-	for _, kv := range settings {
-		out, err := exec.Command("sysctl", "-w", kv[0]+"="+kv[1]).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("sysctl -w %s=%s: %w — %s", kv[0], kv[1], err, out)
+	if cfg.IsGateway {
+		// A redirect can send a LAN client around its egress policy. Linux
+		// sends redirects if either all or the outgoing interface permits it.
+		settings = append(settings,
+			[2]string{"net.ipv4.conf.all.send_redirects", "0"},
+			[2]string{"net.ipv4.conf.default.send_redirects", "0"},
+		)
+		if cfg.LANIface != "" {
+			settings = append(settings, [2]string{"net.ipv4.conf." + cfg.LANIface + ".send_redirects", "0"})
 		}
 	}
-	return nil
+	if cfg.LANIface != "" {
+		settings = append(settings, [2]string{"net.ipv4.conf." + cfg.LANIface + ".rp_filter", "0"})
+	}
+	if cfg.TunnelIface != "" {
+		settings = append(settings, [2]string{"net.ipv4.conf." + cfg.TunnelIface + ".rp_filter", "0"})
+	}
+	return settings
 }
 
 func flushAttachmentRoutes(cfg GatewayConfig) {

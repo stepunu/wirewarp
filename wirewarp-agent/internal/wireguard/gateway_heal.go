@@ -42,7 +42,7 @@ func HealAttachment(cfg GatewayConfig) (healed []string, firstErr error) {
 
 	// 2. sysctl — cheap to re-set; only counts as "healed" if it had to flip
 	// the value (sysctl -w writes regardless, so we re-read first).
-	if changed, err := ensureSysctls(cfg.TunnelIface, cfg.LANIface); err != nil {
+	if changed, err := ensureSysctls(cfg); err != nil {
 		if firstErr == nil {
 			firstErr = fmt.Errorf("sysctl: %w", err)
 		}
@@ -160,19 +160,8 @@ func HealAttachment(cfg GatewayConfig) (healed []string, firstErr error) {
 // any of them had to be flipped (so the heal log only fires when there's
 // real drift). sysctl -w succeeds whether the value changed or not, so we
 // read first.
-func ensureSysctls(tunnelIface, lanIface string) (changed bool, err error) {
-	expect := [][]string{
-		{"net.ipv4.ip_forward", "1"},
-		{"net.ipv4.conf.all.rp_filter", "0"},
-		{"net.ipv4.conf.default.rp_filter", "0"},
-	}
-	if lanIface != "" {
-		expect = append(expect, []string{"net.ipv4.conf." + lanIface + ".rp_filter", "0"})
-	}
-	if tunnelIface != "" {
-		expect = append(expect, []string{"net.ipv4.conf." + tunnelIface + ".rp_filter", "0"})
-	}
-	for _, kv := range expect {
+func ensureSysctls(cfg GatewayConfig) (changed bool, err error) {
+	for _, kv := range cfg.sysctls() {
 		cur, readErr := exec.Command("sysctl", "-n", kv[0]).Output()
 		if readErr == nil && strings.TrimSpace(string(cur)) == kv[1] {
 			continue

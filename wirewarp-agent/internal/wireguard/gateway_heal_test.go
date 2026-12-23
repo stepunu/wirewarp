@@ -8,6 +8,50 @@ import (
 	"testing"
 )
 
+func TestGatewayRedirectPolicy(t *testing.T) {
+	dir := t.TempDir()
+	const sysctl = `#!/bin/sh
+case "$1:$2" in
+    -n:net.ipv4.ip_forward) echo 1 ;;
+    -n:*.rp_filter) echo 0 ;;
+    -n:*.send_redirects)
+        if [ -f "$STATE/$2" ]; then echo 0; else echo 1; fi ;;
+    -w:*.send_redirects=0)
+        if [ "$FAIL" = "1" ]; then exit 1; fi
+        printf '%s\n' "$2" >> "$STATE/writes"
+        : > "$STATE/${2%=0}" ;;
+    *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "sysctl"), []byte(sysctl), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("STATE", dir)
+	t.Setenv("FAIL", "0")
+	cfg := GatewayConfig{LANIface: "ens18", TunnelIface: "wg1"}
+	if changed, err := ensureSysctls(cfg); changed || err != nil {
+		t.Fatalf("ordinary client changed=%t err=%v", changed, err)
+	}
+	cfg.IsGateway = true
+	if changed, err := ensureSysctls(cfg); !changed || err != nil {
+		t.Fatalf("gateway changed=%t err=%v", changed, err)
+	}
+	if changed, err := ensureSysctls(cfg); changed || err != nil {
+		t.Fatalf("second pass changed=%t err=%v", changed, err)
+	}
+	want := "net.ipv4.conf.all.send_redirects=0\nnet.ipv4.conf.default.send_redirects=0\nnet.ipv4.conf.ens18.send_redirects=0\n"
+	got, err := os.ReadFile(filepath.Join(dir, "writes"))
+	if err != nil || string(got) != want {
+		t.Fatalf("sysctl writes=%q err=%v", got, err)
+	}
+	cfg.LANIface = "ens19"
+	t.Setenv("FAIL", "1")
+	if _, err := ensureSysctls(cfg); err == nil || !strings.Contains(err.Error(), "ens19.send_redirects") {
+		t.Fatalf("expected LAN sysctl failure, got %v", err)
+	}
+}
+
 func TestEnsureOutputConnmarkAndReportUsesValidIPTablesCommands(t *testing.T) {
 	binDir := t.TempDir()
 	logPath := filepath.Join(t.TempDir(), "iptables.log")
